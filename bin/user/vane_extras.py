@@ -163,6 +163,26 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
             except locale.Error:
                 continue
 
+    def _cached(self, cache_attr, key, compute_fn):
+        """Generic per-key cache on self, same spirit as the already-
+        existing _astro_cache/_archive_history_cache. get_extension_list()
+        runs once per generated FILE — for [[ToDate]] templates (index,
+        archive, graphs, telemetry, almanac, all the data/*.json files)
+        that means the SAME all-time timespan gets handed in up to a
+        dozen times per report cycle. Without this, an expensive query
+        keyed by timespan (windrose, wind vector, lightning auto-detect)
+        reran from scratch for every single one of those files — the
+        dominant cost on a multi-year database (see GitHub issue #5:
+        ~60s per file, 10-15+ minutes per cycle on a 10-year MariaDB
+        archive). Cached per generator instance, so it only helps within
+        one report-generation run, never serves stale data across runs."""
+        cached = getattr(self, cache_attr, None)
+        if cached and cached[0] == key:
+            return cached[1]
+        result = compute_fn()
+        setattr(self, cache_attr, (key, result))
+        return result
+
     def get_extension_list(self, timespan, db_lookup):
         db_manager = db_lookup()
 
@@ -246,6 +266,57 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
         season_title = season.capitalize()
         accent_style = self._accent_style(season)
 
+        # $vane_windrose/$vane_wind_vector/$vane_lightning_mode are only
+        # ever used by [[ToDate]] templates (index/archive/graphs), whose
+        # timespan always runs up to "now". [[SummaryByMonth]] templates
+        # (archive-%Y-%m.html.tmpl, NOAA-%Y-%m.txt.tmpl, the matching
+        # data/archive json) get a PAST month's timespan instead and
+        # don't reference these at all — but get_extension_list() runs
+        # for every one of those files too (one per historical month:
+        # 120 of them for a 10-year station), and each has its OWN
+        # distinct timespan, so the (start, stop) cache key above never
+        # hits twice. Computing the real queries there was pure waste —
+        # confirmed on a 10-year/1M-row MariaDB test: with only the
+        # per-timespan caching below (no is_todate guard), two reports
+        # took 15m19s; the 120 wasted SummaryByMonth computations were
+        # the dominant cost, not the one real all-time query. Detect
+        # "is this a ToDate call" generically (stop within a day of the
+        # newest record) rather than by template name, since
+        # get_extension_list has no access to which file is rendering.
+        is_todate = abs(timespan.stop - now_stamp) < 86400
+
+        if is_todate:
+            # Cached per (timespan.start, timespan.stop) — see _cached()'s
+            # docstring. The Graphs page deliberately keeps the all-time
+            # $vane_windrose/$vane_wind_vector (its own comment says so);
+            # the Dashboard and Archive pages get genuinely period-scoped
+            # data instead of reusing the same all-time numbers under
+            # those names (GitHub issue #5 part 2).
+            windrose = self._cached("_windrose_cache", (timespan.start, timespan.stop),
+                                     lambda: self._windrose_data(timespan, db_manager))
+            wind_vector = self._cached("_wind_vector_cache", (timespan.start, timespan.stop),
+                                        lambda: self._wind_vector_data(timespan, db_manager))
+            lightning_mode = self._cached("_lightning_cache", (timespan.start, timespan.stop),
+                                           lambda: self._lightning_mode(timespan, db_manager))
+        else:
+            windrose = {"sectors": [], "label_points": [], "calm_pct": 0.0, "has_data": False}
+            wind_vector = {"has_data": False}
+            lightning_mode = "none"
+
+        record_count = self._cached("_record_count_cache", now_stamp,
+                                     lambda: self._record_count(db_manager))
+
+        day_span = weeutil.weeutil.archiveDaySpan(now_stamp)
+        month_span = weeutil.weeutil.archiveMonthSpan(now_stamp)
+        day_windrose = self._cached("_day_windrose_cache", (day_span.start, day_span.stop),
+                                     lambda: self._windrose_data(day_span, db_manager))
+        day_wind_vector = self._cached("_day_wind_vector_cache", (day_span.start, day_span.stop),
+                                        lambda: self._wind_vector_data(day_span, db_manager))
+        month_windrose = self._cached("_month_windrose_cache", (month_span.start, month_span.stop),
+                                       lambda: self._windrose_data(month_span, db_manager))
+        month_wind_vector = self._cached("_month_wind_vector_cache", (month_span.start, month_span.stop),
+                                          lambda: self._wind_vector_data(month_span, db_manager))
+
         return [{"Vane": vane_config,
                  "vane_season": season,
                  "vane_season_title": season_title,
@@ -259,14 +330,18 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
                  "vane_to_report_unit": self._to_report_unit,
                  "vane_pressure_format": self._pressure_format(),
                  "vane_decimals": self._decimals,
-                 "vane_windrose": self._windrose_data(timespan, db_manager),
-                 "vane_wind_vector": self._wind_vector_data(timespan, db_manager),
+                 "vane_windrose": windrose,
+                 "vane_wind_vector": wind_vector,
+                 "vane_day_windrose": day_windrose,
+                 "vane_day_wind_vector": day_wind_vector,
+                 "vane_month_windrose": month_windrose,
+                 "vane_month_wind_vector": month_wind_vector,
                  "vane_rain_color": self._rain_color,
                  "vane_rain_format": self._rain_format,
                  "vane_rain_display": self._rain_display,
                  "vane_weekday": self._weekday_iso,
                  "vane_month_name": self._month_name,
-                 "vane_lightning_mode": self._lightning_mode(timespan, db_manager),
+                 "vane_lightning_mode": lightning_mode,
                  "vane_lightning_api": self._vane_lightning_api,
                  "vane_dashboard_plugins_html": self._dashboard_plugins_html(),
                  "vane_language_name": self._language_name,
@@ -283,11 +358,21 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
                  "vane_day_records": astro["day_records"],
                  "vane_fmt_ts": self._fmt_ts,
                  "vane_num": self._num,
-                 "vane_telemetry_services": self._telemetry_services(),
-                 "vane_power_voltage": self._power_voltage(),
-                 "vane_storage": self._storage_info(),
-                 "vane_record_count": self._record_count(db_manager),
-                 "vane_archive_history": self._archive_history(db_manager)}]
+                 # Cached per now_stamp too — when configured, these shell
+                 # out (log_command/power_voltage_command), same wasted-
+                 # per-file-reruns issue as windrose/wind_vector above.
+                 "vane_telemetry_services": self._cached(
+                     "_telemetry_services_cache", now_stamp, self._telemetry_services),
+                 "vane_power_voltage": self._cached(
+                     "_power_voltage_cache", now_stamp, self._power_voltage),
+                 "vane_storage": self._cached(
+                     "_storage_info_cache", now_stamp, self._storage_info),
+                 "vane_record_count": record_count,
+                 "vane_archive_history": self._archive_history(db_manager),
+                 "vane_series_json": (lambda timespan, interval, period:
+                     self._series_json(timespan, db_manager, interval, period, now_stamp)),
+                 "vane_series_json_day": (lambda timespan:
+                     self._series_json_day(timespan, db_manager, now_stamp))}]
 
     def _astro_data(self, now_stamp, db_manager):
         """Sun arc, season events, day length and Skyfield extras — all
@@ -653,6 +738,239 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
                 b = round(c0[2] + (c1[2] - c0[2]) * local)
                 return "#%02x%02x%02x" % (r, g, b)
         return "#94a3b8"
+
+    # (json key, archive column, aggregate type) — shared by week/month/
+    # year/all/archive-month.json.tmpl, which all aggregate the exact
+    # same fields, just at different intervals.
+    _SERIES_SPEC = [
+        ("temp", "outTemp", "avg"),
+        ("dewpoint", "dewpoint", "avg"),
+        ("barometer", "barometer", "avg"),
+        ("windSpeed", "windSpeed", "avg"),
+        ("windGust", "windGust", "max"),
+        ("rain", "rain", "sum"),
+        ("humidity", "outHumidity", "avg"),
+        ("uv", "UV", "avg"),
+        ("radiation", "radiation", "avg"),
+        ("cloudbase", "cloudbase", "avg"),
+        ("et", "ET", "sum"),
+    ]
+    # SQL aggregate function for each WeeWX aggregate_type used above —
+    # all three happen to be plain standard-SQL names.
+    _SQL_AGG_FUNC = {"avg": "AVG", "max": "MAX", "sum": "SUM"}
+
+    def _bucketed_aggregate(self, obs_type, agg_type, timespan, db_manager, interval):
+        """(start_times, values) for one observation, aggregated into
+        `interval`-second buckets across `timespan` — a drop-in
+        replacement for weewx.tags.AggTypeBinder.series()'s own
+        behavior, but via ONE SQL GROUP BY query instead of one query
+        PER BUCKET.
+
+        interval == 86400 (a whole day — what year/all.json.tmpl use)
+        is handled separately by _daily_summary_series(): WeeWX's own
+        dispatcher (weewx.xtypes.xtypes) resolves a day-aligned series
+        to a DIFFERENT, already-fast built-in xtype (DailySummaries,
+        ahead of ArchiveTable in that list) that reads the one-row-per-
+        calendar-day archive_day_<obs> tables directly, bypassing the
+        raw archive table entirely — found by comparing this function's
+        original output against weewx.tags' own result for the daily
+        case specifically, which didn't match: DailySummaries anchors
+        days to LOCAL CALENDAR MIDNIGHT, not to timespan.start, so
+        replicating ArchiveTable's semantics here would have been fast
+        but subtly wrong for year/all's day-by-day charts. See
+        _daily_summary_series()'s own docstring.
+
+        That per-bucket querying is WeeWX's own built-in implementation,
+        not a Vane bug — but on a multi-year archive it's the dominant
+        cost of every data/*.json.tmpl file: an hourly month is ~720
+        buckets, so 11 fields (temp/dewpoint/.../et) means ~7900
+        separate queries for ONE month's JSON file. Confirmed on a real
+        10-year/1M-row MariaDB test (GitHub issue #5): ~3 seconds per
+        monthly archive file, ~6 minutes total across 120 months, before
+        this fix.
+
+        WeeWX's bucket edges stay on constant LOCAL time (see
+        weeutil.weeutil.intervalgen's own docstring/doctest), so bucket
+        duration is NOT perfectly uniform across a DST transition — a
+        single SQL integer-division bucket index can't be used for the
+        whole timespan in that case. Rather than falling back to one
+        query per bucket for the ENTIRE span the moment any one bucket
+        differs (which, measured, made data/all.json.tmpl's 10-year/
+        86400s-interval series take ~25 seconds on its own — ~20 DST
+        transitions over 10 years forced the *whole* series onto the
+        slow path for the sake of ~20 odd-duration days), buckets are
+        grouped into contiguous RUNS of equal duration first (cheap —
+        pure Python, no DB hit). Every run, including a lone DST-
+        transition-day run of length 1, still gets its own fast GROUP BY
+        query — so the slow per-bucket path is never needed at all.
+        """
+        if interval == 86400:
+            return self._daily_summary_series(obs_type, agg_type, timespan, db_manager)
+
+        buckets = [
+            stamp for stamp in weeutil.weeutil.intervalgen(timespan.start, timespan.stop, interval)
+            if not (db_manager.first_timestamp is None or stamp.stop <= db_manager.first_timestamp)
+            and not (db_manager.last_timestamp is None or stamp.start >= db_manager.last_timestamp)
+        ]
+        if not buckets:
+            return [], []
+
+        runs = []
+        run_start = 0
+        for i in range(1, len(buckets) + 1):
+            if i == len(buckets) or (buckets[i].stop - buckets[i].start) != (
+                    buckets[run_start].stop - buckets[run_start].start):
+                runs.append((run_start, i))
+                run_start = i
+
+        try:
+            is_mysql = "mysql" in db_manager.connection.dbtype.lower()
+        except Exception:
+            is_mysql = False
+        sql_func = self._SQL_AGG_FUNC[agg_type]
+        unit, unit_group = weewx.units.getStandardUnitType(
+            db_manager.std_unit_system, obs_type, agg_type)
+        convert = self.generator.converter.convert
+
+        start_vec = [b.start for b in buckets]
+        data_vec = [None] * len(buckets)
+
+        for run_start_idx, run_end_idx in runs:
+            run_buckets = buckets[run_start_idx:run_end_idx]
+            bucket0_start = run_buckets[0].start
+            run_interval = int(run_buckets[0].stop - run_buckets[0].start)
+            idx_expr = (
+                "((dateTime - %d - 1) DIV %d)" % (bucket0_start, run_interval) if is_mysql else
+                "CAST((dateTime - %d - 1) / %d AS INTEGER)" % (bucket0_start, run_interval)
+            )
+            query = (
+                "SELECT %s AS bucket_idx, %s(%s) FROM %s "
+                "WHERE dateTime > ? AND dateTime <= ? AND %s IS NOT NULL "
+                "GROUP BY bucket_idx" % (
+                    idx_expr, sql_func, obs_type, db_manager.table_name, obs_type)
+            )
+            try:
+                for bucket_idx, value in db_manager.genSql(
+                        query, (run_buckets[0].start, run_buckets[-1].stop)):
+                    data_vec[run_start_idx + int(bucket_idx)] = (
+                        convert((value, unit, unit_group))[0] if value is not None else None)
+            except Exception as e:
+                log.info("Vane: bucketed series query failed for %s/%s: %s", obs_type, agg_type, e)
+                continue
+
+        return start_vec, data_vec
+
+    # Column expression per aggregate type, reading the pre-aggregated
+    # one-row-per-calendar-day archive_day_<obs> table directly instead
+    # of the raw archive — 'avg' is wsum/sumtime (a time-weighted
+    # average), matching how WeeWX's own DailySummaries xtype and this
+    # file's _archive_history() both compute a daily/monthly average
+    # from these same columns, not a plain AVG(value) over the day's
+    # individual readings.
+    _DAILY_SUMMARY_EXPR = {
+        "avg": "wsum / sumtime",
+        "max": "max",
+        "sum": "sum",
+    }
+
+    def _daily_summary_series(self, obs_type, agg_type, timespan, db_manager):
+        """(start_times, values) at one point per calendar day, read
+        straight from archive_day_<obs> — see _bucketed_aggregate()'s
+        docstring for why this has to be a separate path from the
+        general bucketing logic there, not just interval=86400 handed
+        to the same bucket math: the summary table already has exactly
+        one row per LOCAL calendar day (dateTime = start of that day),
+        so this is a single plain range query, no bucket/GROUP BY logic
+        needed at all — simpler as well as faster than the general
+        path, and it's what makes the alignment match WeeWX's own
+        DailySummaries xtype exactly (both filter the same `dateTime`
+        column the same way, by construction)."""
+        expr = self._DAILY_SUMMARY_EXPR[agg_type]
+        table = "%s_day_%s" % (db_manager.table_name, obs_type)
+        query = (
+            "SELECT dateTime, %s FROM %s "
+            "WHERE dateTime > ? AND dateTime <= ? AND count > 0 "
+            "ORDER BY dateTime" % (expr, table)
+        )
+        start_vec, raw_vec = [], []
+        try:
+            for ts, value in db_manager.genSql(query, (timespan.start, timespan.stop)):
+                start_vec.append(ts)
+                raw_vec.append(value)
+        except Exception as e:
+            log.info("Vane: daily summary query failed for %s/%s: %s", obs_type, agg_type, e)
+            return [], []
+
+        unit, unit_group = weewx.units.getStandardUnitType(
+            db_manager.std_unit_system, obs_type, agg_type)
+        convert = self.generator.converter.convert
+        data_vec = [convert((v, unit, unit_group))[0] if v is not None else None
+                    for v in raw_vec]
+        return start_vec, data_vec
+
+    def _series_json(self, timespan, db_manager, interval, period, now_stamp=None):
+        """Complete JSON body for week/month/year/all/archive-month
+        data files — see _bucketed_aggregate()."""
+        obj = {"period": period}
+        if now_stamp is not None:
+            obj["generated"] = now_stamp
+        for key, obs, agg in self._SERIES_SPEC:
+            start_vec, data_vec = self._bucketed_aggregate(obs, agg, timespan, db_manager, interval)
+            obj[key] = [start_vec, data_vec]
+        return json.dumps(obj)
+
+    # day.json.tmpl's fields are mostly raw (no aggregation — already a
+    # single fast query, see weewx.xtypes.ArchiveTable.get_series's
+    # "no aggregation" branch, nothing to optimize there), except
+    # rain/et which bucket at 1800s — same treatment as the others.
+    _DAY_RAW_OBS = ["outTemp", "dewpoint", "barometer", "windSpeed", "windGust",
+                    "outHumidity", "UV", "radiation", "cloudbase"]
+    _DAY_JSON_KEYS = {
+        "outTemp": "temp", "dewpoint": "dewpoint", "barometer": "barometer",
+        "windSpeed": "windSpeed", "windGust": "windGust", "outHumidity": "humidity",
+        "UV": "uv", "radiation": "radiation", "cloudbase": "cloudbase",
+    }
+
+    def _raw_series(self, obs_type, timespan, db_manager):
+        """(start_times, values) with NO aggregation — already one query
+        (see weewx.xtypes.ArchiveTable.get_series's "no aggregation"
+        branch); reimplemented here only so day.json.tmpl can go through
+        the same single $vane_series_json_day() call as the aggregated
+        templates, instead of mixing in separate $day.<obs>.series()
+        tags for this one file."""
+        query = ("SELECT dateTime, %s, usUnits, `interval` FROM %s "
+                  "WHERE dateTime > ? AND dateTime <= ?" % (obs_type, db_manager.table_name))
+        start_vec, data_vec = [], []
+        std_unit_system = None
+        try:
+            for ts, value, unit_system, interval_min in db_manager.genSql(
+                    query, (timespan.start, timespan.stop)):
+                if std_unit_system is None:
+                    std_unit_system = unit_system
+                start_vec.append(ts - interval_min * 60)
+                data_vec.append(value)
+        except Exception as e:
+            log.info("Vane: raw series query failed for %s: %s", obs_type, e)
+            return [], []
+        if std_unit_system is None:
+            return [], []
+        unit, unit_group = weewx.units.getStandardUnitType(std_unit_system, obs_type)
+        convert = self.generator.converter.convert
+        data_vec = [convert((v, unit, unit_group))[0] if v is not None else None
+                    for v in data_vec]
+        return start_vec, data_vec
+
+    def _series_json_day(self, timespan, db_manager, now_stamp=None):
+        obj = {"period": "day"}
+        if now_stamp is not None:
+            obj["generated"] = now_stamp
+        for obs in self._DAY_RAW_OBS:
+            start_vec, data_vec = self._raw_series(obs, timespan, db_manager)
+            obj[self._DAY_JSON_KEYS[obs]] = [start_vec, data_vec]
+        for key, obs in (("rain", "rain"), ("et", "ET")):
+            start_vec, data_vec = self._bucketed_aggregate(obs, "sum", timespan, db_manager, 1800)
+            obj[key] = [start_vec, data_vec]
+        return json.dumps(obj)
 
     WINDROSE_SECTORS = 16
 
