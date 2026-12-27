@@ -13,6 +13,7 @@ Two responsibilities, both motivated in docs/THEME_PLAN.md:
    its own for this).
 """
 
+import datetime
 import json
 import locale
 import logging
@@ -38,7 +39,7 @@ log = logging.getLogger(__name__)
 # the generated HTML already has new markup, which can visibly break the
 # layout until the user hard-refreshes. Bump this alongside install.py's
 # version whenever static/css or static/js changes.
-VANE_VERSION = "0.4.5"
+VANE_VERSION = "0.4.6"
 
 # Module-level so it survives between report runs inside weewxd; see
 # VaneExtras._day_length_year_data.
@@ -298,10 +299,14 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
                                         lambda: self._wind_vector_data(timespan, db_manager))
             lightning_mode = self._cached("_lightning_cache", (timespan.start, timespan.stop),
                                            lambda: self._lightning_mode(timespan, db_manager))
+            warnings_mode = self._cached("_warnings_cache", (timespan.start, timespan.stop),
+                                          lambda: self._warnings_mode(timespan, db_manager))
         else:
             windrose = {"sectors": [], "label_points": [], "calm_pct": 0.0, "has_data": False}
             wind_vector = {"has_data": False}
             lightning_mode = "none"
+            warnings_mode = "none"
+            self._vane_warnings = []
 
         record_count = self._cached("_record_count_cache", now_stamp,
                                      lambda: self._record_count(db_manager))
@@ -339,10 +344,13 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
                  "vane_rain_color": self._rain_color,
                  "vane_rain_format": self._rain_format,
                  "vane_rain_display": self._rain_display,
+                 "vane_last_rain": self._last_rain(timespan, db_manager),
                  "vane_weekday": self._weekday_iso,
                  "vane_month_name": self._month_name,
                  "vane_lightning_mode": lightning_mode,
                  "vane_lightning_api": self._vane_lightning_api,
+                 "vane_warnings_mode": warnings_mode,
+                 "vane_warnings": self._vane_warnings,
                  "vane_dashboard_plugins_html": self._dashboard_plugins_html(),
                  "vane_language_name": self._language_name,
                  "vane_language_flag": self._language_flag,
@@ -1273,6 +1281,24 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
         """Format a rain amount for display in the report's rain unit."""
         return locale.format_string(cls._rain_format(unit_name), value if value is not None else 0)
 
+    def _last_rain(self, timespan, db_manager):
+        """Time elapsed since rain was last recorded (long form, e.g.
+        '6 hours, 25 minutes'), for the rain-week tile. Equivalent to
+        weewx-time_since's $time_since('rain>0') but inline — no point
+        depending on a 2-star, installer-less third-party extension for
+        one SQL lookup.
+        """
+        row = db_manager.getSql(
+            "SELECT dateTime FROM %s WHERE rain > 0 AND dateTime <= %d "
+            "ORDER BY dateTime DESC LIMIT 1" % (db_manager.table_name, timespan.stop))
+        if not row:
+            return None
+        delta_vt = weewx.units.ValueTuple(timespan.stop - row[0], 'second', 'group_deltatime')
+        return weewx.units.ValueHelper(delta_vt, context='day',
+                                        formatter=self.generator.formatter,
+                                        converter=self.generator.converter).long_form(
+            format_string="%(day)d%(day_label)s, %(hour)d%(hour_label)s, %(minute)d%(minute_label)s")
+
     def _lightning_mode(self, timespan, db_manager):
         """Decides where the dashboard's lightning tile gets its data from
         (skin.conf [Vane][[Lightning]]):
@@ -1336,6 +1362,85 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
             }
         except Exception as e:
             log.info("Vane: lightning api_url fetch failed: %s", e)
+            return None
+
+    def _warnings_mode(self, timespan, db_manager):
+        """Decides whether the dashboard's weather-warnings banner is shown
+        (skin.conf [Vane][[Warnings]]):
+          auto - show if api_url is configured, else hide
+          api  - same as auto (kept for naming parity with [[Lightning]])
+          none - never show the banner
+
+        Deliberately generic, same pattern as _lightning_mode: Vane's core
+        never hardcodes a specific provider (KNMI, DWD, ...) — see
+        THEME_PLAN.md "Personal integrations are a separate plugin". A
+        configured api_url must return Vane's fixed minimal JSON shape;
+        adapting a provider's own response/parsing to that is the plugin's
+        job (e.g. a small KNMI adapter reusing an existing warnings
+        parser), not this file's. Icons/animation stay Vane's own — no
+        provider map/icon images.
+        """
+        self._vane_warnings = []
+        cfg = self.generator.skin_dict.get("Vane", {}).get("Warnings", {})
+        source = cfg.get("source", "auto")
+        if source == "none":
+            return "none"
+
+        api_url = (cfg.get("api_url") or "").strip()
+        if not api_url:
+            return "none"
+        self._vane_warnings = self._fetch_warnings_api(
+            api_url, cfg.get("api_timeout", "5")) or []
+        return "api" if self._vane_warnings else "none"
+
+    @staticmethod
+    def _fetch_warnings_api(url, timeout):
+        """GETs `url` and expects a JSON body of the shape
+        {"warnings": [{"severity": "minor|moderate|severe|extreme",
+        "color": "yellow|orange|red", "headline": <str>,
+        "description": <str or null>, "onset": <ISO8601 or null>,
+        "expires": <ISO8601 or null>, "areas": [<str>, ...]}, ...]} —
+        Vane's fixed, provider-agnostic contract (see _warnings_mode).
+        ISO8601 rather than epoch seconds because that's what a plain
+        JSON warnings API naturally returns (this is also, verbatim, the
+        shape KNMI-warnings adapters like ontladingen.nl's /api/warnings
+        already produce — no bespoke per-provider glue needed for that
+        one). Converted to epoch here so the template can keep using
+        $vane_fmt_ts like every other Vane timestamp. Entries missing
+        severity or headline are dropped rather than rejecting the whole
+        response, so one malformed entry from a provider doesn't blank
+        the entire banner."""
+        try:
+            with urllib.request.urlopen(url, timeout=float(timeout)) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            warnings = []
+            for w in data.get("warnings", []):
+                if not w.get("severity") or not w.get("headline"):
+                    continue
+                warnings.append({
+                    "severity": w.get("severity"),
+                    "color": w.get("color"),
+                    "headline": w.get("headline"),
+                    "description": w.get("description"),
+                    "areas": w.get("areas") or [],
+                    "onset": VaneExtras._iso_to_epoch(w.get("onset")),
+                    "expires": VaneExtras._iso_to_epoch(w.get("expires")),
+                })
+            return warnings
+        except Exception as e:
+            log.info("Vane: warnings api_url fetch failed: %s", e)
+            return None
+
+    @staticmethod
+    def _iso_to_epoch(s):
+        """ISO8601 string (optionally 'Z'-suffixed) -> epoch seconds, or
+        None. datetime.fromisoformat() doesn't accept a bare 'Z' before
+        Python 3.11, which is why this doesn't just call it directly."""
+        if not s:
+            return None
+        try:
+            return datetime.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+        except (ValueError, TypeError):
             return None
 
     def _mqtt_config_json(self):

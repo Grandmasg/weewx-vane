@@ -116,6 +116,31 @@
           </div>
         </header>
 
+        #if $vane_warnings_mode == 'api' and $vane_warnings
+        <section class="card warnings-banner" aria-label="$gettext('Weather warnings')">
+          #set $sev_colors = {"yellow": "#eab308", "orange": "#f97316", "red": "#ef4444", "minor": "#eab308", "moderate": "#f97316", "severe": "#ef4444", "extreme": "#ef4444"}
+          #for $w in $vane_warnings
+          #set $sev_color = $sev_colors.get($w.get("color") or $w.get("severity"), "#eab308")
+          #set $areas_str = ", ".join($w.get("areas") or [])
+          <div class="warning-row" data-severity="$w.get('severity')">
+            <span class="live-dot" style="background:$sev_color"></span>
+            <div class="warning-text">
+              <span class="warning-headline">$w.get("headline")</span>
+              #if $areas_str
+              <span class="warning-areas">$areas_str</span>
+              #end if
+              #if $w.get("description")
+              <span class="warning-desc">$w.get("description")</span>
+              #end if
+            </div>
+            #if $w.get("expires")
+            <span class="warning-expires">$gettext("until") $vane_fmt_ts($w.get("expires"))</span>
+            #end if
+          </div>
+          #end for
+        </section>
+        #end if
+
         <div class="row-wrap">
 
           <section class="hero-card card">
@@ -588,6 +613,9 @@
                   </div>
                   #end for
                 </div>
+                #if $vane_last_rain
+                <span class="tile-sub">$gettext("Last rain"): $vane_last_rain $gettext("ago")</span>
+                #end if
               </div>
               #end if
               #if $year.outTemp.has_data
