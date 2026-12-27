@@ -1402,10 +1402,8 @@ class VaneExtras(weewx.cheetahgenerator.SearchList):
         "expires": <ISO8601 or null>, "areas": [<str>, ...]}, ...]} —
         Vane's fixed, provider-agnostic contract (see _warnings_mode).
         ISO8601 rather than epoch seconds because that's what a plain
-        JSON warnings API naturally returns (this is also, verbatim, the
-        shape KNMI-warnings adapters like ontladingen.nl's /api/warnings
-        already produce — no bespoke per-provider glue needed for that
-        one). Converted to epoch here so the template can keep using
+        JSON warnings API naturally returns. Converted to epoch here
+        so the template can keep using
         $vane_fmt_ts like every other Vane timestamp. Entries missing
         severity or headline are dropped rather than rejecting the whole
         response, so one malformed entry from a provider doesn't blank
